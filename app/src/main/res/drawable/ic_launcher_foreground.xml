@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Tactical Guard Shield -->
+    <path
+        android:fillColor="#0F172A"
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="3.2"
+        android:strokeLineJoin="round"
+        android:pathData="M54,24 L77,32 L77,53 C77,68 66,79 54,84 C42,79 31,68 31,53 L31,32 Z" />
+
+    <!-- Inner Bevel -->
+    <path
+        android:strokeColor="#1E3A5F"
+        android:strokeWidth="1.2"
+        android:strokeLineJoin="round"
+        android:pathData="M54,29 L72.5,35.5 L72.5,52.5 C72.5,64.8 63.6,73.8 54,78.2 C44.4,73.8 35.5,64.8 35.5,52.5 L35.5,35.5 Z" />
+
+    <!-- Radar Outer Wave -->
+    <path
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="2.6"
+        android:strokeLineCap="round"
+        android:pathData="M42.5,48.5 A15,15 0 0,1 65.5,48.5" />
+
+    <!-- Radar Inner Wave -->
+    <path
+        android:strokeColor="#7DD3FC"
+        android:strokeWidth="2.4"
+        android:strokeLineCap="round"
+        android:pathData="M47,53 A9,9 0 0,1 61,53" />
+
+    <!-- Active Guard Presence Core -->
+    <path
+        android:fillColor="#10B981"
+        android:pathData="M54,54.5 A4.5,4.5 0 1,1 53.99,54.5 Z" />
+
+    <!-- Vertical Precision Lock Line -->
+    <path
+        android:strokeColor="#10B981"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="round"
+        android:pathData="M54,65.5 L54,72" />
+</vector>
