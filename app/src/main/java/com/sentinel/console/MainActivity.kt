@@ -6,10 +6,17 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import android.view.View
 import android.view.ViewGroup
@@ -40,14 +47,20 @@ import androidx.core.view.WindowInsetsControllerCompat
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
 
 class MainActivity : AppCompatActivity() {
 
     companion object {
+        // Strictly whitelisted local ESP32 endpoints only
         private const val HOST_MAIN = "192.168.1.222"
         private const val HOST_BACKUP = "192.168.4.1"
         private const val URL_MAIN = "http://192.168.1.222/"
@@ -58,6 +71,14 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_MODE = "active_endpoint_mode"
         private const val MODE_MAIN = "MAIN"
         private const val MODE_BACKUP = "BACKUP"
+
+        // ESP32-safe timing constants (strictly sequential, never concurrent)
+        private const val RETRY_INTERVAL_MS = 2000L
+        private const val PROBE_TIMEOUT_MS = 2000
+        private const val RESUME_PROBE_TIMEOUT_MS = 1500
+        private const val BG_KEEPALIVE_INTERVAL_MS = 25_000L
+        private const val BG_KEEPALIVE_TIMEOUT_MS = 1500
+        private const val PAGE_LOAD_WATCHDOG_MS = 12_000L
     }
 
     private lateinit var rootLayout: LinearLayout
@@ -70,19 +91,93 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnBackupHotspot: TextView
     private lateinit var btnReload: ImageButton
     private lateinit var loadProgressBar: ProgressBar
+    private lateinit var txtOfflineTitle: TextView
     private lateinit var txtOfflineTarget: TextView
+    private lateinit var txtRetryCounter: TextView
     private lateinit var txtOfflineHint: TextView
     private lateinit var btnRetryNow: TextView
     private lateinit var btnSwitchAlternate: TextView
 
+    private lateinit var connectivityManager: ConnectivityManager
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val probeExecutor = Executors.newSingleThreadExecutor()
+
     private var webView: WebView? = null
     private var activeMode: String = MODE_MAIN
+    private var manualModeOverride: Boolean = false
     private var mainFrameErrorActive: Boolean = false
+    private var isDashboardReady: Boolean = false
+    private var isInForeground: Boolean = false
+    private var clearHttpCacheOnNextLoad: Boolean = false
     private var lastBackPressMs: Long = 0L
+
+    @Volatile
+    private var boundWifiNetwork: Network? = null
+    private var lastObservedNetworkHandle: Long = -1L
+    private var wifiCallbackRegistered: Boolean = false
+
+    // Strict single-flight guard so ESP32 synchronous WebServer is NEVER hit concurrently
+    private val probeInFlight = AtomicBoolean(false)
+    private val retryLoopActive = AtomicBoolean(false)
+    private val retryAttemptCount = AtomicInteger(0)
+    private val bgKeepAliveActive = AtomicBoolean(false)
+
+    private val retryLoopRunnable = Runnable {
+        if (!retryLoopActive.get() || isFinishing || isDestroyed) return@Runnable
+        runSequentialRetryProbe()
+    }
+
+    private val bgKeepAliveRunnable = Runnable {
+        if (!bgKeepAliveActive.get() || isInForeground || isFinishing || isDestroyed) return@Runnable
+        runBackgroundArpKeepAliveProbe()
+    }
+
+    private val pageLoadWatchdogRunnable = Runnable {
+        if (!isInForeground || isFinishing || isDestroyed) return@Runnable
+        if (!isDashboardReady && offlineOverlay.visibility != View.VISIBLE) {
+            mainFrameErrorActive = true
+            webView?.stopLoading()
+            loadProgressBar.visibility = View.GONE
+            showConnectingOverlay("Sentinel Timed Out — Reconnecting...")
+            startRetryLoop(immediate = false, resetCounter = true)
+        }
+    }
+
+    private val wifiNetworkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            mainHandler.post {
+                handleWifiConnectedOrUpdated(network, null)
+            }
+        }
+
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+            mainHandler.post {
+                handleWifiConnectedOrUpdated(network, linkProperties)
+            }
+        }
+
+        override fun onLost(network: Network) {
+            mainHandler.post {
+                if (boundWifiNetwork == network) {
+                    boundWifiNetwork = null
+                    lastObservedNetworkHandle = -1L
+                    connectivityManager.bindProcessToNetwork(null)
+                    stopBackgroundArpKeepAlive()
+                    setStatusIndicator(StatusState.OFFLINE)
+
+                    if (isInForeground && !isDashboardReady) {
+                        txtRetryCounter.text = "Waiting for Wi-Fi / SENTINEL-OFFLINE..."
+                    }
+                }
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
+
+        connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
         bindViews()
         setupSystemBarsAndInsets()
@@ -93,10 +188,67 @@ class MainActivity : AppCompatActivity() {
 
         setupListeners()
         setupBackNavigation()
+
+        // 1. Register TRANSPORT_WIFI (with NET_CAPABILITY_INTERNET removed for offline AP support)
+        registerWifiBindingCallback()
+        bindCurrentWifiImmediately(autoDetectEndpoint = true)
         updateModeUi()
 
+        // 2. Build hardened WebView
         createAndAttachWebView()
-        loadActiveEndpoint(clearHttpCache = false)
+
+        // 3. Begin with clean dark overlay + sequential /api/status pre-flight probe
+        showConnectingOverlay("Connecting to Sentinel...")
+        startRetryLoop(immediate = true, resetCounter = true)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        isInForeground = true
+
+        // Stop background 25s ARP keep-alive immediately (foreground page polls every 750ms itself)
+        stopBackgroundArpKeepAlive()
+
+        // Re-lock process strictly to Wi-Fi after screen unlock / app switch
+        bindCurrentWifiImmediately(autoDetectEndpoint = !manualModeOverride)
+
+        val wv = webView
+        val currentUri = wv?.url?.let { Uri.parse(it) }
+        val onExpectedDashboard = wv != null &&
+            isDashboardReady &&
+            !mainFrameErrorActive &&
+            offlineOverlay.visibility != View.VISIBLE &&
+            currentUri != null &&
+            isAllowedUri(currentUri) &&
+            currentUri.host == activeHost()
+
+        if (onExpectedDashboard) {
+            // Quick 1.5s health verification: if healthy, resume live JS WITHOUT reloading or wiping sessionStorage
+            verifyDashboardHealthOnResume()
+        } else if (!retryLoopActive.get()) {
+            showConnectingOverlay("Connecting to Sentinel...")
+            startRetryLoop(immediate = true, resetCounter = true)
+        } else {
+            // Retry loop already running: nudge immediately on unlock
+            mainHandler.removeCallbacks(retryLoopRunnable)
+            mainHandler.post(retryLoopRunnable)
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        isInForeground = false
+        cancelPageLoadWatchdog()
+
+        // Pause aggressive 2s foreground retry loop while app is not visible
+        if (retryLoopActive.get()) {
+            mainHandler.removeCallbacks(retryLoopRunnable)
+        }
+
+        // Start lightweight 25s ARP keep-alive ONLY if Wi-Fi is currently connected
+        if (boundWifiNetwork != null) {
+            startBackgroundArpKeepAlive()
+        }
     }
 
     private fun bindViews() {
@@ -110,7 +262,9 @@ class MainActivity : AppCompatActivity() {
         btnBackupHotspot = findViewById(R.id.btnBackupHotspot)
         btnReload = findViewById(R.id.btnReload)
         loadProgressBar = findViewById(R.id.loadProgressBar)
+        txtOfflineTitle = findViewById(R.id.txtOfflineTitle)
         txtOfflineTarget = findViewById(R.id.txtOfflineTarget)
+        txtRetryCounter = findViewById(R.id.txtRetryCounter)
         txtOfflineHint = findViewById(R.id.txtOfflineHint)
         btnRetryNow = findViewById(R.id.btnRetryNow)
         btnSwitchAlternate = findViewById(R.id.btnSwitchAlternate)
@@ -141,16 +295,18 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupListeners() {
         btnMainWifi.setOnClickListener {
+            manualModeOverride = true
             if (activeMode != MODE_MAIN) {
-                switchMode(MODE_MAIN)
+                switchMode(MODE_MAIN, savePreference = true, triggerReconnect = true)
             } else {
                 forceReload()
             }
         }
 
         btnBackupHotspot.setOnClickListener {
+            manualModeOverride = true
             if (activeMode != MODE_BACKUP) {
-                switchMode(MODE_BACKUP)
+                switchMode(MODE_BACKUP, savePreference = true, triggerReconnect = true)
             } else {
                 forceReload()
             }
@@ -161,12 +317,16 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnRetryNow.setOnClickListener {
-            forceReload()
+            bindCurrentWifiImmediately(autoDetectEndpoint = false)
+            mainHandler.removeCallbacks(retryLoopRunnable)
+            retryLoopActive.set(true)
+            runSequentialRetryProbe()
         }
 
         btnSwitchAlternate.setOnClickListener {
+            manualModeOverride = true
             val alternate = if (activeMode == MODE_MAIN) MODE_BACKUP else MODE_MAIN
-            switchMode(alternate)
+            switchMode(alternate, savePreference = true, triggerReconnect = true)
         }
     }
 
@@ -193,19 +353,132 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
-    private fun switchMode(newMode: String) {
-        activeMode = newMode
-        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_MODE, activeMode)
-            .apply()
-        updateModeUi()
-        loadActiveEndpoint(clearHttpCache = true)
+    // --- 1. STRICT TRANSPORT_WIFI BINDING (INCLUDING OFFLINE ESP32 HOTSPOT) ---
+
+    private fun registerWifiBindingCallback() {
+        if (wifiCallbackRegistered) return
+        try {
+            val request = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                // Critical: remove NET_CAPABILITY_INTERNET so offline AP (192.168.4.1) also binds
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            connectivityManager.registerNetworkCallback(request, wifiNetworkCallback)
+            wifiCallbackRegistered = true
+        } catch (_: Exception) {
+        }
     }
 
-    private fun activeBaseUrl(): String {
-        return if (activeMode == MODE_MAIN) URL_MAIN else URL_BACKUP
+    private fun bindCurrentWifiImmediately(autoDetectEndpoint: Boolean) {
+        val wifiNet = findActiveWifiNetwork()
+        if (wifiNet != null) {
+            boundWifiNetwork = wifiNet
+            lastObservedNetworkHandle = wifiNet.networkHandle
+            connectivityManager.bindProcessToNetwork(wifiNet)
+            if (autoDetectEndpoint) {
+                val lp = connectivityManager.getLinkProperties(wifiNet)
+                autoDetectEndpointFromLink(lp, triggerReconnectIfChanged = false)
+            }
+        }
     }
+
+    @Suppress("DEPRECATION")
+    private fun findActiveWifiNetwork(): Network? {
+        val active = connectivityManager.activeNetwork
+        if (active != null) {
+            val caps = connectivityManager.getNetworkCapabilities(active)
+            if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                return active
+            }
+        }
+        return connectivityManager.allNetworks.firstOrNull { net ->
+            val caps = connectivityManager.getNetworkCapabilities(net)
+            caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        }
+    }
+
+    private fun handleWifiConnectedOrUpdated(network: Network, suppliedLp: LinkProperties?) {
+        val handle = network.networkHandle
+        val isNewWifiSession = handle != lastObservedNetworkHandle
+        lastObservedNetworkHandle = handle
+
+        boundWifiNetwork = network
+        connectivityManager.bindProcessToNetwork(network)
+
+        if (isNewWifiSession) {
+            manualModeOverride = false
+        }
+
+        val lp = suppliedLp ?: connectivityManager.getLinkProperties(network)
+        val endpointSwitched = if (!manualModeOverride) {
+            autoDetectEndpointFromLink(lp, triggerReconnectIfChanged = isInForeground)
+        } else {
+            false
+        }
+
+        if (isInForeground) {
+            if (endpointSwitched) return
+
+            if (isNewWifiSession) {
+                // Returning home or switching routers: automatically probe & load/resume
+                if (!isDashboardReady || offlineOverlay.visibility == View.VISIBLE) {
+                    showConnectingOverlay("Wi-Fi Connected — Syncing Sentinel...")
+                    startRetryLoop(immediate = true, resetCounter = true)
+                } else {
+                    verifyDashboardHealthOnResume()
+                }
+            } else if (retryLoopActive.get()) {
+                // Already waiting for Sentinel: nudge probe right away
+                mainHandler.removeCallbacks(retryLoopRunnable)
+                mainHandler.post(retryLoopRunnable)
+            }
+        } else {
+            // App running in background: resume 25s ARP warm-up timer
+            startBackgroundArpKeepAlive()
+        }
+    }
+
+    private fun autoDetectEndpointFromLink(
+        lp: LinkProperties?,
+        triggerReconnectIfChanged: Boolean
+    ): Boolean {
+        if (lp == null) return false
+
+        val isOfflineApSubnet = lp.linkAddresses.any { addr ->
+            val ip = addr.address?.hostAddress ?: ""
+            ip.startsWith("192.168.4.")
+        } || lp.routes.any { route ->
+            route.gateway?.hostAddress == HOST_BACKUP
+        }
+
+        val targetMode = if (isOfflineApSubnet) MODE_BACKUP else MODE_MAIN
+        if (targetMode != activeMode) {
+            switchMode(targetMode, savePreference = true, triggerReconnect = triggerReconnectIfChanged)
+            return true
+        }
+        return false
+    }
+
+    private fun switchMode(newMode: String, savePreference: Boolean, triggerReconnect: Boolean) {
+        activeMode = newMode
+        if (savePreference) {
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_MODE, activeMode)
+                .apply()
+        }
+        updateModeUi()
+        if (triggerReconnect) {
+            isDashboardReady = false
+            mainFrameErrorActive = false
+            cancelPageLoadWatchdog()
+            showConnectingOverlay("Connecting to Sentinel...")
+            startRetryLoop(immediate = true, resetCounter = true)
+        }
+    }
+
+    private fun activeHost(): String = if (activeMode == MODE_MAIN) HOST_MAIN else HOST_BACKUP
+    private fun activeBaseUrl(): String = if (activeMode == MODE_MAIN) URL_MAIN else URL_BACKUP
 
     private fun updateModeUi() {
         val mainSelected = activeMode == MODE_MAIN
@@ -227,15 +500,245 @@ class MainActivity : AppCompatActivity() {
         if (mainSelected) {
             txtOfflineTarget.text = "http://192.168.1.222"
             txtOfflineHint.text =
-                "Main Mode (Home Wi-Fi) could not reach Sentinel.\nCheck Wi-Fi or connect to SENTINEL-OFFLINE hotspot."
+                "Locked to Wi-Fi (4G/5G bypassed). Dashboard opens automatically as soon as Sentinel responds."
             btnSwitchAlternate.text = "SWITCH TO HOTSPOT (192.168.4.1)"
         } else {
             txtOfflineTarget.text = "http://192.168.4.1"
             txtOfflineHint.text =
-                "Backup Mode could not reach Sentinel.\nEnsure phone is connected to SENTINEL-OFFLINE Wi-Fi."
+                "Locked to SENTINEL-OFFLINE Hotspot. Dashboard opens automatically as soon as Sentinel responds."
             btnSwitchAlternate.text = "SWITCH TO WI-FI (192.168.1.222)"
         }
     }
+
+    // --- 2. ZERO-ERROR-PAGE SEQUENTIAL AUTO-RETRY ENGINE (MAX 1 PROBE, 2s GAP) ---
+
+    private fun showConnectingOverlay(title: String) {
+        txtOfflineTitle.text = title
+        updateModeUi()
+        updateRetryCounterText()
+        offlineOverlay.visibility = View.VISIBLE
+        setStatusIndicator(StatusState.CONNECTING)
+    }
+
+    private fun updateRetryCounterText() {
+        val count = retryAttemptCount.get()
+        txtRetryCounter.text = when {
+            boundWifiNetwork == null && findActiveWifiNetwork() == null ->
+                "Waiting for Wi-Fi / SENTINEL-OFFLINE..."
+            count <= 0 -> "Probing /api/status..."
+            else -> "Attempt #$count • Auto-retrying every 2s"
+        }
+    }
+
+    private fun startRetryLoop(immediate: Boolean, resetCounter: Boolean) {
+        mainHandler.removeCallbacks(retryLoopRunnable)
+        if (resetCounter) {
+            retryAttemptCount.set(0)
+        }
+        retryLoopActive.set(true)
+        updateRetryCounterText()
+        if (immediate) {
+            mainHandler.post(retryLoopRunnable)
+        } else {
+            mainHandler.postDelayed(retryLoopRunnable, RETRY_INTERVAL_MS)
+        }
+    }
+
+    private fun stopRetryLoop() {
+        retryLoopActive.set(false)
+        mainHandler.removeCallbacks(retryLoopRunnable)
+    }
+
+    private fun runSequentialRetryProbe() {
+        if (!retryLoopActive.get() || !isInForeground || isFinishing || isDestroyed) return
+
+        // Enforce strictly max 1 probe in flight at any time
+        if (!probeInFlight.compareAndSet(false, true)) {
+            mainHandler.removeCallbacks(retryLoopRunnable)
+            mainHandler.postDelayed(retryLoopRunnable, RETRY_INTERVAL_MS)
+            return
+        }
+
+        val targetHost = activeHost()
+        val wifiNet = boundWifiNetwork ?: findActiveWifiNetwork()
+
+        if (wifiNet == null) {
+            probeInFlight.set(false)
+            setStatusIndicator(StatusState.OFFLINE)
+            txtRetryCounter.text = "Waiting for Wi-Fi / SENTINEL-OFFLINE..."
+            if (retryLoopActive.get() && isInForeground) {
+                mainHandler.removeCallbacks(retryLoopRunnable)
+                mainHandler.postDelayed(retryLoopRunnable, RETRY_INTERVAL_MS)
+            }
+            return
+        }
+
+        val attempt = retryAttemptCount.incrementAndGet()
+        txtRetryCounter.text = "Attempt #$attempt • Probing /api/status..."
+        setStatusIndicator(StatusState.CONNECTING)
+
+        probeExecutor.execute {
+            val reachable = try {
+                probeHttpStatus200(wifiNet, "http://$targetHost/api/status", PROBE_TIMEOUT_MS)
+            } catch (_: Exception) {
+                false
+            } finally {
+                probeInFlight.set(false)
+            }
+
+            if (isFinishing || isDestroyed) return@execute
+
+            mainHandler.post {
+                if (reachable && activeHost() == targetHost) {
+                    stopRetryLoop()
+                    val shouldClearCache = clearHttpCacheOnNextLoad
+                    clearHttpCacheOnNextLoad = false
+                    loadActiveEndpointIntoWebView(clearHttpCache = shouldClearCache)
+                } else if (retryLoopActive.get() && isInForeground) {
+                    updateRetryCounterText()
+                    // Minimum full 2-second gap AFTER current probe completes
+                    mainHandler.removeCallbacks(retryLoopRunnable)
+                    mainHandler.postDelayed(retryLoopRunnable, RETRY_INTERVAL_MS)
+                }
+            }
+        }
+    }
+
+    // --- 3. INSTANT ON-RESUME HEALTH CHECK (NO RELOAD IF HEALTHY) ---
+
+    private fun verifyDashboardHealthOnResume() {
+        val targetHost = activeHost()
+        val wifiNet = boundWifiNetwork ?: findActiveWifiNetwork()
+
+        if (wifiNet == null) {
+            isDashboardReady = false
+            showConnectingOverlay("Wi-Fi Lost — Reconnecting...")
+            startRetryLoop(immediate = false, resetCounter = true)
+            return
+        }
+
+        if (!probeInFlight.compareAndSet(false, true)) return
+
+        setStatusIndicator(StatusState.CONNECTING)
+
+        probeExecutor.execute {
+            val healthy = try {
+                probeHttpStatus200(wifiNet, "http://$targetHost/api/status", RESUME_PROBE_TIMEOUT_MS)
+            } catch (_: Exception) {
+                false
+            } finally {
+                probeInFlight.set(false)
+            }
+
+            if (isFinishing || isDestroyed) return@execute
+
+            mainHandler.post {
+                if (!isInForeground || activeHost() != targetHost) return@post
+
+                if (healthy && isDashboardReady && !mainFrameErrorActive) {
+                    // Instant live radar resume without wiping Admin Vault sessionStorage
+                    setStatusIndicator(StatusState.ONLINE)
+                    webView?.evaluateJavascript(
+                        "(function(){ if(typeof fetchStatus==='function'){ try{ isFetching=false; }catch(e){} fetchStatus(); } })();",
+                        null
+                    )
+                } else {
+                    // Stale/broken connection -> kick off clean auto-retry loop
+                    isDashboardReady = false
+                    showConnectingOverlay("Connecting to Sentinel...")
+                    startRetryLoop(immediate = false, resetCounter = true)
+                }
+            }
+        }
+    }
+
+    // --- 4. LIGHTWEIGHT 25-SECOND BACKGROUND ARP KEEP-ALIVE ---
+
+    private fun startBackgroundArpKeepAlive() {
+        if (isInForeground || boundWifiNetwork == null) return
+        bgKeepAliveActive.set(true)
+        mainHandler.removeCallbacks(bgKeepAliveRunnable)
+        mainHandler.postDelayed(bgKeepAliveRunnable, BG_KEEPALIVE_INTERVAL_MS)
+    }
+
+    private fun stopBackgroundArpKeepAlive() {
+        bgKeepAliveActive.set(false)
+        mainHandler.removeCallbacks(bgKeepAliveRunnable)
+    }
+
+    private fun runBackgroundArpKeepAliveProbe() {
+        val wifiNet = boundWifiNetwork
+        if (!bgKeepAliveActive.get() || isInForeground || wifiNet == null) {
+            stopBackgroundArpKeepAlive()
+            return
+        }
+
+        if (!probeInFlight.compareAndSet(false, true)) {
+            if (bgKeepAliveActive.get() && !isInForeground) {
+                mainHandler.postDelayed(bgKeepAliveRunnable, BG_KEEPALIVE_INTERVAL_MS)
+            }
+            return
+        }
+
+        val targetHost = activeHost()
+
+        probeExecutor.execute {
+            try {
+                // Single tiny GET /api/status to keep phone <-> router ARP table warm
+                probeHttpStatus200(wifiNet, "http://$targetHost/api/status", BG_KEEPALIVE_TIMEOUT_MS)
+            } catch (_: Exception) {
+            } finally {
+                probeInFlight.set(false)
+            }
+
+            if (!isFinishing && !isDestroyed) {
+                mainHandler.post {
+                    if (bgKeepAliveActive.get() && !isInForeground && boundWifiNetwork != null) {
+                        mainHandler.removeCallbacks(bgKeepAliveRunnable)
+                        mainHandler.postDelayed(bgKeepAliveRunnable, BG_KEEPALIVE_INTERVAL_MS)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun probeHttpStatus200(wifiNet: Network, urlString: String, timeoutMs: Int): Boolean {
+        var conn: HttpURLConnection? = null
+        return try {
+            val url = URL(urlString)
+            conn = (wifiNet.openConnection(url) as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                useCaches = false
+                instanceFollowRedirects = false
+                setRequestProperty("Connection", "close")
+                setRequestProperty("Accept", "application/json")
+            }
+            val code = conn.responseCode
+            // Drain & close response body cleanly so ESP32 synchronous WebServer frees the socket immediately
+            try {
+                val stream = if (code in 200..399) conn.inputStream else conn.errorStream
+                stream?.use { input ->
+                    val buffer = ByteArray(256)
+                    while (input.read(buffer) != -1) {
+                        // Drain body
+                    }
+                }
+            } catch (_: Exception) {
+            }
+            code == 200
+        } catch (_: Exception) {
+            false
+        } finally {
+            try {
+                conn?.disconnect()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    // --- 5. HARDENED WEBVIEW (ETAG CACHE + SESSIONSTORAGE + STRICT 2-IP WHITELIST) ---
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun createAndAttachWebView() {
@@ -254,8 +757,8 @@ class MainActivity : AppCompatActivity() {
 
             settings.apply {
                 javaScriptEnabled = true
-                domStorageEnabled = true // Required for Admin Vault 10-min sessionStorage
-                cacheMode = WebSettings.LOAD_NO_CACHE // Always live, never stale
+                domStorageEnabled = true // Preserves 10-min Admin Vault sessionStorage token
+                cacheMode = WebSettings.LOAD_DEFAULT // Respects ESP32 ETag caching to keep ESP32 light
                 useWideViewPort = true
                 loadWithOverviewMode = true
                 builtInZoomControls = false
@@ -272,7 +775,7 @@ class MainActivity : AppCompatActivity() {
                 setGeolocationEnabled(false)
                 javaScriptCanOpenWindowsAutomatically = false
                 setSupportMultipleWindows(false)
-                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             }
 
             addJavascriptInterface(SentinelExportBridge(), "SentinelExport")
@@ -305,7 +808,7 @@ class MainActivity : AppCompatActivity() {
                     val uri = request?.url ?: return blockedResponse()
                     val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: ""
 
-                    // Allow strictly whitelisted ESP32 endpoints + internal blob/data exports
+                    // Strict 2-host whitelist + internal blob/data for CSV export
                     if (isAllowedUri(uri) || scheme == "blob" || scheme == "data") {
                         return null
                     }
@@ -315,15 +818,18 @@ class MainActivity : AppCompatActivity() {
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     super.onPageStarted(view, url, favicon)
                     mainFrameErrorActive = false
-                    offlineOverlay.visibility = View.GONE
                     loadProgressBar.visibility = View.VISIBLE
                     setStatusIndicator(StatusState.CONNECTING)
+                    armPageLoadWatchdog()
                 }
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
+                    cancelPageLoadWatchdog()
                     loadProgressBar.visibility = View.GONE
-                    if (!mainFrameErrorActive) {
+                    if (!mainFrameErrorActive && isAllowedUri(url?.let { Uri.parse(it) })) {
+                        isDashboardReady = true
+                        stopRetryLoop()
                         offlineOverlay.visibility = View.GONE
                         setStatusIndicator(StatusState.ONLINE)
                     }
@@ -335,12 +841,14 @@ class MainActivity : AppCompatActivity() {
                     error: WebResourceError?
                 ) {
                     super.onReceivedError(view, request, error)
-                    // Only interrupt UI on main-frame failure; never disturb live background /api polling
+                    // Only intercept main-frame failures; never disturb live background /api polling
                     if (request?.isForMainFrame == true) {
+                        cancelPageLoadWatchdog()
                         mainFrameErrorActive = true
+                        isDashboardReady = false
                         loadProgressBar.visibility = View.GONE
-                        offlineOverlay.visibility = View.VISIBLE
-                        setStatusIndicator(StatusState.OFFLINE)
+                        showConnectingOverlay("Connecting to Sentinel...")
+                        startRetryLoop(immediate = false, resetCounter = true)
                     }
                 }
 
@@ -348,10 +856,12 @@ class MainActivity : AppCompatActivity() {
                     view: WebView?,
                     detail: RenderProcessGoneDetail?
                 ): Boolean {
-                    // Self-heal WebView renderer so live dashboard never stays dead
                     runOnUiThread {
+                        cancelPageLoadWatchdog()
+                        isDashboardReady = false
                         createAndAttachWebView()
-                        loadActiveEndpoint(clearHttpCache = false)
+                        showConnectingOverlay("Recovering Sentinel Console...")
+                        startRetryLoop(immediate = true, resetCounter = true)
                     }
                     return true
                 }
@@ -365,7 +875,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
-                // Strictly deny Location, Camera, Mic, and File Chooser
+                // Deny Location, Camera, Microphone, and File Chooser strictly
                 override fun onGeolocationPermissionsShowPrompt(
                     origin: String?,
                     callback: GeolocationPermissions.Callback?
@@ -386,7 +896,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            // Seamless CSV Export for Analytics & SysLog (supports blob: and whitelisted http:)
+            // CSV Export support for Analytics & SysLog (blob: and whitelisted http:)
             setDownloadListener { url, _, contentDisposition, mimeType, _ ->
                 if (url == null) return@setDownloadListener
                 val uri = Uri.parse(url)
@@ -428,14 +938,23 @@ class MainActivity : AppCompatActivity() {
         webViewContainer.addView(wv)
     }
 
-    private fun loadActiveEndpoint(clearHttpCache: Boolean) {
+    private fun armPageLoadWatchdog() {
+        mainHandler.removeCallbacks(pageLoadWatchdogRunnable)
+        mainHandler.postDelayed(pageLoadWatchdogRunnable, PAGE_LOAD_WATCHDOG_MS)
+    }
+
+    private fun cancelPageLoadWatchdog() {
+        mainHandler.removeCallbacks(pageLoadWatchdogRunnable)
+    }
+
+    private fun loadActiveEndpointIntoWebView(clearHttpCache: Boolean) {
         val wv = webView ?: return
+        bindCurrentWifiImmediately(autoDetectEndpoint = false)
         mainFrameErrorActive = false
-        offlineOverlay.visibility = View.GONE
         setStatusIndicator(StatusState.CONNECTING)
         wv.stopLoading()
         if (clearHttpCache) {
-            // Clears HTTP cache ONLY; preserves Admin Vault sessionStorage
+            // Clears HTTP cache only; keeps Admin Vault sessionStorage intact
             wv.clearCache(true)
         }
         wv.loadUrl(activeBaseUrl())
@@ -445,27 +964,19 @@ class MainActivity : AppCompatActivity() {
         btnReload.animate().cancel()
         btnReload.animate().rotationBy(360f).setDuration(380L).start()
 
-        val wv = webView ?: run {
+        bindCurrentWifiImmediately(autoDetectEndpoint = false)
+        cancelPageLoadWatchdog()
+
+        if (webView == null) {
             createAndAttachWebView()
-            loadActiveEndpoint(clearHttpCache = true)
-            return
         }
 
+        // Route manual reload through instant pre-flight check + HTTP cache clear so error page never flashes
+        clearHttpCacheOnNextLoad = true
+        isDashboardReady = false
         mainFrameErrorActive = false
-        offlineOverlay.visibility = View.GONE
-        setStatusIndicator(StatusState.CONNECTING)
-        wv.stopLoading()
-        wv.clearCache(true)
-
-        val currentUrl = wv.url
-        val targetUri = currentUrl?.let { Uri.parse(it) }
-        val activeHost = if (activeMode == MODE_MAIN) HOST_MAIN else HOST_BACKUP
-
-        if (targetUri != null && isAllowedUri(targetUri) && targetUri.host == activeHost) {
-            wv.loadUrl(currentUrl)
-        } else {
-            wv.loadUrl(activeBaseUrl())
-        }
+        showConnectingOverlay("Refreshing Sentinel...")
+        startRetryLoop(immediate = true, resetCounter = true)
     }
 
     private fun isAllowedUri(uri: Uri?): Boolean {
@@ -572,6 +1083,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        stopRetryLoop()
+        stopBackgroundArpKeepAlive()
+        cancelPageLoadWatchdog()
+        if (wifiCallbackRegistered) {
+            try {
+                connectivityManager.unregisterNetworkCallback(wifiNetworkCallback)
+            } catch (_: Exception) {
+            }
+            wifiCallbackRegistered = false
+        }
+        connectivityManager.bindProcessToNetwork(null)
+        probeExecutor.shutdownNow()
         webView?.let {
             webViewContainer.removeView(it)
             it.destroy()
