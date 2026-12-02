@@ -22,7 +22,7 @@
             android:paddingStart="12dp"
             android:paddingEnd="10dp">
 
-            <!-- Brand + Status Dot -->
+            <!-- Brand + Live Status Dot -->
             <ImageView
                 android:layout_width="22dp"
                 android:layout_height="22dp"
@@ -84,7 +84,7 @@
                     android:textStyle="bold" />
             </LinearLayout>
 
-            <!-- Dedicated Guaranteed Reload Button -->
+            <!-- Dedicated Hard Reload Button -->
             <ImageButton
                 android:id="@+id/btnReload"
                 android:layout_width="38dp"
@@ -108,13 +108,13 @@
                 android:layout_width="match_parent"
                 android:layout_height="match_parent"
                 android:max="100"
-                android:progressTint="#38BDF8"
                 android:progressBackgroundTint="#1E293B"
+                android:progressTint="#38BDF8"
                 android:visibility="gone" />
         </FrameLayout>
     </LinearLayout>
 
-    <!-- Main Viewport + Custom Native Offline Overlay -->
+    <!-- Main Viewport + Zero-Error-Page Auto-Retry Overlay -->
     <FrameLayout
         android:layout_width="match_parent"
         android:layout_height="0dp"
@@ -126,29 +126,32 @@
             android:layout_height="match_parent"
             android:background="#0B1120" />
 
-        <!-- Clean Offline / Unreachable Overlay -->
+        <!-- Opaque Dark Connecting / Auto-Retry Overlay -->
         <LinearLayout
             android:id="@+id/offlineOverlay"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
             android:background="#0B1120"
+            android:clickable="true"
+            android:focusable="true"
             android:gravity="center"
             android:orientation="vertical"
             android:padding="28dp"
             android:visibility="gone">
 
             <ImageView
-                android:layout_width="52dp"
-                android:layout_height="52dp"
-                android:alpha="0.9"
-                android:contentDescription="Offline"
+                android:layout_width="54dp"
+                android:layout_height="54dp"
+                android:alpha="0.95"
+                android:contentDescription="Sentinel Link"
                 android:src="@drawable/ic_shield_badge" />
 
             <TextView
+                android:id="@+id/txtOfflineTitle"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="16dp"
-                android:text="Sentinel Unreachable"
+                android:text="Connecting to Sentinel..."
                 android:textColor="#F8FAFC"
                 android:textSize="19sp"
                 android:textStyle="bold" />
@@ -164,30 +167,40 @@
                 android:textSize="13sp" />
 
             <TextView
+                android:id="@+id/txtRetryCounter"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:fontFamily="monospace"
+                android:text="Probing /api/status (Attempt #1)"
+                android:textColor="#10B981"
+                android:textSize="12sp" />
+
+            <TextView
                 android:id="@+id/txtOfflineHint"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="12dp"
+                android:layout_marginTop="10dp"
                 android:gravity="center"
                 android:lineSpacingExtra="3dp"
-                android:text="Verify phone is connected to Home Wi-Fi, or connect to SENTINEL-OFFLINE hotspot and switch mode."
+                android:text="Locked to Wi-Fi (4G/5G bypassed). Dashboard will open automatically as soon as Sentinel responds."
                 android:textColor="#94A3B8"
                 android:textSize="13sp" />
 
             <TextView
                 android:id="@+id/btnRetryNow"
-                android:layout_width="220dp"
+                android:layout_width="230dp"
                 android:layout_height="44dp"
                 android:layout_marginTop="24dp"
                 android:gravity="center"
-                android:text="RETRY CONNECTION"
+                android:text="RETRY NOW"
                 android:textColor="#0B1120"
                 android:textSize="13sp"
                 android:textStyle="bold" />
 
             <TextView
                 android:id="@+id/btnSwitchAlternate"
-                android:layout_width="220dp"
+                android:layout_width="230dp"
                 android:layout_height="42dp"
                 android:layout_marginTop="12dp"
                 android:gravity="center"
