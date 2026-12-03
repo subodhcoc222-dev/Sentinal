@@ -7,14 +7,14 @@
     android:gravity="center_vertical"
     android:orientation="horizontal"
     android:paddingStart="12dp"
-    android:paddingTop="6dp"
-    android:paddingEnd="10dp"
-    android:paddingBottom="6dp">
+    android:paddingTop="5dp"
+    android:paddingEnd="9dp"
+    android:paddingBottom="5dp">
 
     <ImageView
         android:id="@+id/w_slim_dot"
-        android:layout_width="11dp"
-        android:layout_height="11dp"
+        android:layout_width="10dp"
+        android:layout_height="10dp"
         android:layout_marginEnd="6dp"
         android:contentDescription="Status"
         android:scaleType="fitCenter" />
@@ -24,10 +24,11 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_marginEnd="8dp"
+        android:letterSpacing="0.05"
         android:maxLines="1"
         android:text="AT DESK"
-        android:textColor="#10B981"
-        android:textSize="11sp"
+        android:textColor="#FFFFFF"
+        android:textSize="10.5sp"
         android:textStyle="bold" />
 
     <TextView
@@ -40,8 +41,8 @@
         android:fontFamily="monospace"
         android:maxLines="1"
         android:text="S1 • 1h 12m"
-        android:textColor="#CBD5E1"
-        android:textSize="11sp"
+        android:textColor="#A1A1AA"
+        android:textSize="10.5sp"
         android:textStyle="bold" />
 
     <TextView
@@ -51,8 +52,8 @@
         android:layout_marginEnd="8dp"
         android:fontFamily="monospace"
         android:maxLines="1"
-        android:text="Brk 18m"
-        android:textColor="#38BDF8"
+        android:text="18m"
+        android:textColor="#FFFFFF"
         android:textSize="11sp"
         android:textStyle="bold" />
 
@@ -63,30 +64,32 @@
         android:layout_marginEnd="8dp"
         android:fontFamily="monospace"
         android:maxLines="1"
-        android:textColor="#38BDF8"
-        android:textSize="11.5sp"
+        android:textColor="#FFFFFF"
+        android:textSize="11sp"
         android:textStyle="bold"
         android:visibility="gone" />
 
     <TextView
         android:id="@+id/w_slim_btn_bio"
         android:layout_width="wrap_content"
-        android:layout_height="26dp"
+        android:layout_height="24dp"
         android:layout_marginEnd="4dp"
         android:background="@drawable/widget_pill_bio"
         android:gravity="center"
+        android:letterSpacing="0.05"
         android:maxLines="1"
-        android:paddingStart="10dp"
-        android:paddingEnd="10dp"
+        android:paddingStart="9dp"
+        android:paddingEnd="9dp"
         android:text="BIO"
-        android:textColor="#A5F3FC"
-        android:textSize="10sp"
+        android:textColor="#E4E4E7"
+        android:textSize="9.5sp"
         android:textStyle="bold" />
 
     <ImageView
         android:id="@+id/w_slim_refresh"
-        android:layout_width="26dp"
-        android:layout_height="26dp"
+        android:layout_width="24dp"
+        android:layout_height="24dp"
+        android:alpha="0.80"
         android:contentDescription="Sync"
         android:padding="4dp"
         android:scaleType="fitCenter"
