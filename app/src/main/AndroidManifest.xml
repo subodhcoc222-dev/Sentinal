@@ -25,5 +25,57 @@
             </intent-filter>
         </activity>
 
+        <!-- Widget 1: 4x2 Master Command Card -->
+        <receiver
+            android:name=".CommandWidgetProvider"
+            android:exported="true"
+            android:label="Sentinel Command (4x2)">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_command_info" />
+        </receiver>
+
+        <!-- Widget 2: 2x2 Apple-Style Break Gauge -->
+        <receiver
+            android:name=".BreakRingWidgetProvider"
+            android:exported="true"
+            android:label="Sentinel Break Ring (2x2)">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_break_ring_info" />
+        </receiver>
+
+        <!-- Widget 3: 2x2 Aroma Diffuser Ring -->
+        <receiver
+            android:name=".DiffuserWidgetProvider"
+            android:exported="true"
+            android:label="Sentinel Diffuser (2x2)">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_diffuser_info" />
+        </receiver>
+
+        <!-- Widget 4: 4x1 Ultra-Slim Control Dock -->
+        <receiver
+            android:name=".SlimDockWidgetProvider"
+            android:exported="true"
+            android:label="Sentinel Slim Dock (4x1)">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_slim_dock_info" />
+        </receiver>
+
     </application>
 </manifest>
