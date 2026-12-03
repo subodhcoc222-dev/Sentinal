@@ -1,8 +1,13 @@
 package com.sentinel.console
 
+import android.Manifest
 import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
@@ -17,7 +22,9 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.MediaStore
+import android.provider.Settings
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.GeolocationPermissions
@@ -40,7 +47,9 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -76,8 +85,6 @@ class MainActivity : AppCompatActivity() {
         private const val RETRY_INTERVAL_MS = 2000L
         private const val PROBE_TIMEOUT_MS = 2000
         private const val RESUME_PROBE_TIMEOUT_MS = 1500
-        private const val BG_KEEPALIVE_INTERVAL_MS = 25_000L
-        private const val BG_KEEPALIVE_TIMEOUT_MS = 1500
         private const val PAGE_LOAD_WATCHDOG_MS = 12_000L
     }
 
@@ -110,26 +117,46 @@ class MainActivity : AppCompatActivity() {
     private var isInForeground: Boolean = false
     private var clearHttpCacheOnNextLoad: Boolean = false
     private var lastBackPressMs: Long = 0L
+    private var batteryPromptChecked: Boolean = false
 
     @Volatile
     private var boundWifiNetwork: Network? = null
     private var lastObservedNetworkHandle: Long = -1L
     private var wifiCallbackRegistered: Boolean = false
+    private var linkReceiverRegistered: Boolean = false
 
     // Strict single-flight guard so ESP32 synchronous WebServer is NEVER hit concurrently
     private val probeInFlight = AtomicBoolean(false)
     private val retryLoopActive = AtomicBoolean(false)
     private val retryAttemptCount = AtomicInteger(0)
-    private val bgKeepAliveActive = AtomicBoolean(false)
+
+    private val notificationPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        // Start 24/7 service regardless of choice and proceed to battery optimization prompt
+        SentinelLiveService.ensureRunning(applicationContext)
+        requestUnrestrictedBatteryIfNeeded()
+    }
+
+    private val linkRecoveredReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != SentinelLiveService.ACTION_LINK_RECOVERED) return
+            if (!isInForeground || isFinishing || isDestroyed) return
+
+            bindCurrentWifiImmediately(autoDetectEndpoint = !manualModeOverride)
+            if (!isDashboardReady || offlineOverlay.visibility == View.VISIBLE) {
+                mainHandler.removeCallbacks(retryLoopRunnable)
+                retryLoopActive.set(true)
+                runSequentialRetryProbe()
+            } else {
+                verifyDashboardHealthOnResume()
+            }
+        }
+    }
 
     private val retryLoopRunnable = Runnable {
         if (!retryLoopActive.get() || isFinishing || isDestroyed) return@Runnable
         runSequentialRetryProbe()
-    }
-
-    private val bgKeepAliveRunnable = Runnable {
-        if (!bgKeepAliveActive.get() || isInForeground || isFinishing || isDestroyed) return@Runnable
-        runBackgroundArpKeepAliveProbe()
     }
 
     private val pageLoadWatchdogRunnable = Runnable {
@@ -161,13 +188,10 @@ class MainActivity : AppCompatActivity() {
                 if (boundWifiNetwork == network) {
                     boundWifiNetwork = null
                     lastObservedNetworkHandle = -1L
-                    connectivityManager.bindProcessToNetwork(null)
-                    stopBackgroundArpKeepAlive()
+                    if (!SentinelLiveService.isServiceRunning) {
+                        connectivityManager.bindProcessToNetwork(null)
+                    }
                     setStatusIndicator(StatusState.OFFLINE)
-
-                    // Update home screen widgets to Offline state immediately without firing network calls
-                    SentinelWidgetStore.markOffline(applicationContext)
-                    SentinelWidgetEngine.updateAllWidgetsFromCache(applicationContext)
 
                     if (isInForeground && !isDashboardReady) {
                         txtRetryCounter.text = "Waiting for Wi-Fi / SENTINEL-OFFLINE..."
@@ -195,13 +219,17 @@ class MainActivity : AppCompatActivity() {
 
         // 1. Register TRANSPORT_WIFI (with NET_CAPABILITY_INTERNET removed for offline AP support)
         registerWifiBindingCallback()
+        registerLinkRecoveredReceiver()
         bindCurrentWifiImmediately(autoDetectEndpoint = true)
         updateModeUi()
 
-        // 2. Build hardened WebView
+        // 2. Ask 24/7 permissions immediately on first launch & start persistent service
+        requestRequiredBackgroundPermissions()
+
+        // 3. Build hardened WebView
         createAndAttachWebView()
 
-        // 3. Begin with clean dark overlay + sequential /api/status pre-flight probe
+        // 4. Begin with clean dark overlay + sequential /api/status pre-flight probe
         showConnectingOverlay("Connecting to Sentinel...")
         startRetryLoop(immediate = true, resetCounter = true)
     }
@@ -209,10 +237,8 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         isInForeground = true
+        SentinelLiveService.setMainAppForeground(applicationContext, true)
         webView?.onResume()
-
-        // Stop background 25s ARP keep-alive immediately (foreground page polls every 750ms itself)
-        stopBackgroundArpKeepAlive()
 
         // Re-lock process strictly to Wi-Fi after screen unlock / app switch
         bindCurrentWifiImmediately(autoDetectEndpoint = !manualModeOverride)
@@ -246,15 +272,58 @@ class MainActivity : AppCompatActivity() {
         webView?.onPause()
         cancelPageLoadWatchdog()
 
-        // Pause aggressive 2s foreground retry loop while app is not visible
+        // Pause foreground retry loop while app is not visible
         if (retryLoopActive.get()) {
             mainHandler.removeCallbacks(retryLoopRunnable)
         }
 
-        // Sync home screen widgets immediately as user returns to launcher + start 25s ARP keep-alive
-        if (boundWifiNetwork != null) {
-            SentinelWidgetEngine.refreshAllAsync(applicationContext, forceConfig = false)
-            startBackgroundArpKeepAlive()
+        // Hand off live sync + 25s ARP warm-up to 24/7 SentinelLiveService immediately
+        SentinelLiveService.setMainAppForeground(applicationContext, false)
+    }
+
+    private fun requestRequiredBackgroundPermissions() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                return
+            }
+        }
+        SentinelLiveService.ensureRunning(applicationContext)
+        requestUnrestrictedBatteryIfNeeded()
+    }
+
+    @SuppressLint("BatteryLife")
+    private fun requestUnrestrictedBatteryIfNeeded() {
+        if (batteryPromptChecked) return
+        batteryPromptChecked = true
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+                val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                    data = Uri.parse("package:$packageName")
+                }
+                startActivity(intent)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun registerLinkRecoveredReceiver() {
+        if (linkReceiverRegistered) return
+        try {
+            val filter = IntentFilter(SentinelLiveService.ACTION_LINK_RECOVERED)
+            ContextCompat.registerReceiver(
+                this,
+                linkRecoveredReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            linkReceiverRegistered = true
+        } catch (_: Exception) {
         }
     }
 
@@ -367,7 +436,6 @@ class MainActivity : AppCompatActivity() {
         try {
             val request = NetworkRequest.Builder()
                 .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                // Critical: remove NET_CAPABILITY_INTERNET so offline AP (192.168.4.1) also binds
                 .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 .build()
             connectivityManager.registerNetworkCallback(request, wifiNetworkCallback)
@@ -427,7 +495,6 @@ class MainActivity : AppCompatActivity() {
             if (endpointSwitched) return
 
             if (isNewWifiSession) {
-                // Returning home or switching routers: automatically probe & load/resume
                 if (!isDashboardReady || offlineOverlay.visibility == View.VISIBLE) {
                     showConnectingOverlay("Wi-Fi Connected — Syncing Sentinel...")
                     startRetryLoop(immediate = true, resetCounter = true)
@@ -435,16 +502,9 @@ class MainActivity : AppCompatActivity() {
                     verifyDashboardHealthOnResume()
                 }
             } else if (retryLoopActive.get()) {
-                // Already waiting for Sentinel: nudge probe right away
                 mainHandler.removeCallbacks(retryLoopRunnable)
                 mainHandler.post(retryLoopRunnable)
             }
-        } else {
-            // App running in background: wake up home screen widgets & resume 25s ARP warm-up
-            if (isNewWifiSession) {
-                SentinelWidgetEngine.refreshAllAsync(applicationContext, forceConfig = false)
-            }
-            startBackgroundArpKeepAlive()
         }
     }
 
@@ -562,7 +622,6 @@ class MainActivity : AppCompatActivity() {
     private fun runSequentialRetryProbe() {
         if (!retryLoopActive.get() || !isInForeground || isFinishing || isDestroyed) return
 
-        // Enforce strictly max 1 probe in flight at any time
         if (!probeInFlight.compareAndSet(false, true)) {
             mainHandler.removeCallbacks(retryLoopRunnable)
             mainHandler.postDelayed(retryLoopRunnable, RETRY_INTERVAL_MS)
@@ -606,7 +665,6 @@ class MainActivity : AppCompatActivity() {
                     loadActiveEndpointIntoWebView(clearHttpCache = shouldClearCache)
                 } else if (retryLoopActive.get() && isInForeground) {
                     updateRetryCounterText()
-                    // Minimum full 2-second gap AFTER current probe completes
                     mainHandler.removeCallbacks(retryLoopRunnable)
                     mainHandler.postDelayed(retryLoopRunnable, RETRY_INTERVAL_MS)
                 }
@@ -646,67 +704,15 @@ class MainActivity : AppCompatActivity() {
                 if (!isInForeground || activeHost() != targetHost) return@post
 
                 if (healthy && isDashboardReady && !mainFrameErrorActive) {
-                    // Instant live radar resume without wiping Admin Vault sessionStorage
                     setStatusIndicator(StatusState.ONLINE)
                     webView?.evaluateJavascript(
                         "(function(){ if(typeof fetchStatus==='function'){ try{ isFetching=false; }catch(e){} fetchStatus(); } })();",
                         null
                     )
                 } else {
-                    // Stale/broken connection -> kick off clean auto-retry loop
                     isDashboardReady = false
                     showConnectingOverlay("Connecting to Sentinel...")
                     startRetryLoop(immediate = false, resetCounter = true)
-                }
-            }
-        }
-    }
-
-    // --- 4. LIGHTWEIGHT 25-SECOND BACKGROUND ARP KEEP-ALIVE ---
-
-    private fun startBackgroundArpKeepAlive() {
-        if (isInForeground || boundWifiNetwork == null) return
-        bgKeepAliveActive.set(true)
-        mainHandler.removeCallbacks(bgKeepAliveRunnable)
-        mainHandler.postDelayed(bgKeepAliveRunnable, BG_KEEPALIVE_INTERVAL_MS)
-    }
-
-    private fun stopBackgroundArpKeepAlive() {
-        bgKeepAliveActive.set(false)
-        mainHandler.removeCallbacks(bgKeepAliveRunnable)
-    }
-
-    private fun runBackgroundArpKeepAliveProbe() {
-        val wifiNet = boundWifiNetwork
-        if (!bgKeepAliveActive.get() || isInForeground || wifiNet == null) {
-            stopBackgroundArpKeepAlive()
-            return
-        }
-
-        if (!probeInFlight.compareAndSet(false, true)) {
-            if (bgKeepAliveActive.get() && !isInForeground) {
-                mainHandler.postDelayed(bgKeepAliveRunnable, BG_KEEPALIVE_INTERVAL_MS)
-            }
-            return
-        }
-
-        val targetHost = activeHost()
-
-        probeExecutor.execute {
-            try {
-                // Single tiny GET /api/status to keep phone <-> router ARP table warm
-                probeHttpStatus200(wifiNet, "http://$targetHost/api/status", BG_KEEPALIVE_TIMEOUT_MS)
-            } catch (_: Exception) {
-            } finally {
-                probeInFlight.set(false)
-            }
-
-            if (!isFinishing && !isDestroyed) {
-                mainHandler.post {
-                    if (bgKeepAliveActive.get() && !isInForeground && boundWifiNetwork != null) {
-                        mainHandler.removeCallbacks(bgKeepAliveRunnable)
-                        mainHandler.postDelayed(bgKeepAliveRunnable, BG_KEEPALIVE_INTERVAL_MS)
-                    }
                 }
             }
         }
@@ -726,13 +732,12 @@ class MainActivity : AppCompatActivity() {
                 setRequestProperty("Accept", "application/json")
             }
             val code = conn.responseCode
-            // Drain & close response body cleanly so ESP32 synchronous WebServer frees the socket immediately
             try {
                 val stream = if (code in 200..399) conn.inputStream else conn.errorStream
                 stream?.use { input ->
                     val buffer = ByteArray(256)
                     while (input.read(buffer) != -1) {
-                        // Drain body
+                        // Drain body cleanly
                     }
                 }
             } catch (_: Exception) {
@@ -748,7 +753,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // --- 5. HARDENED WEBVIEW (ETAG CACHE + SESSIONSTORAGE + STRICT 2-IP WHITELIST) ---
+    // --- 4. HARDENED WEBVIEW (ETAG CACHE + SESSIONSTORAGE + STRICT 2-IP WHITELIST) ---
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun createAndAttachWebView() {
@@ -767,15 +772,14 @@ class MainActivity : AppCompatActivity() {
 
             settings.apply {
                 javaScriptEnabled = true
-                domStorageEnabled = true // Preserves 10-min Admin Vault sessionStorage token
-                cacheMode = WebSettings.LOAD_DEFAULT // Respects ESP32 ETag caching to keep ESP32 light
+                domStorageEnabled = true
+                cacheMode = WebSettings.LOAD_DEFAULT
                 useWideViewPort = true
                 loadWithOverviewMode = true
                 builtInZoomControls = false
                 displayZoomControls = false
                 setSupportZoom(false)
 
-                // Hard Lockdown: Zero File, Content, Location, or Popup Access
                 allowFileAccess = false
                 allowContentAccess = false
                 @Suppress("DEPRECATION")
@@ -818,7 +822,6 @@ class MainActivity : AppCompatActivity() {
                     val uri = request?.url ?: return blockedResponse()
                     val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: ""
 
-                    // Strict 2-host whitelist + internal blob/data for CSV export
                     if (isAllowedUri(uri) || scheme == "blob" || scheme == "data") {
                         return null
                     }
@@ -851,7 +854,6 @@ class MainActivity : AppCompatActivity() {
                     error: WebResourceError?
                 ) {
                     super.onReceivedError(view, request, error)
-                    // Only intercept main-frame failures; never disturb live background /api polling
                     if (request?.isForMainFrame == true) {
                         cancelPageLoadWatchdog()
                         mainFrameErrorActive = true
@@ -885,7 +887,6 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
-                // Deny Location, Camera, Microphone, and File Chooser strictly
                 override fun onGeolocationPermissionsShowPrompt(
                     origin: String?,
                     callback: GeolocationPermissions.Callback?
@@ -906,7 +907,6 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            // CSV Export support for Analytics & SysLog (blob: and whitelisted http:)
             setDownloadListener { url, _, contentDisposition, mimeType, _ ->
                 if (url == null) return@setDownloadListener
                 val uri = Uri.parse(url)
@@ -964,7 +964,6 @@ class MainActivity : AppCompatActivity() {
         setStatusIndicator(StatusState.CONNECTING)
         wv.stopLoading()
         if (clearHttpCache) {
-            // Clears HTTP cache only; keeps Admin Vault sessionStorage intact
             wv.clearCache(true)
         }
         wv.loadUrl(activeBaseUrl())
@@ -981,7 +980,6 @@ class MainActivity : AppCompatActivity() {
             createAndAttachWebView()
         }
 
-        // Route manual reload through instant pre-flight check + HTTP cache clear so error page never flashes
         clearHttpCacheOnNextLoad = true
         isDashboardReady = false
         mainFrameErrorActive = false
@@ -1093,8 +1091,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        isInForeground = false
         stopRetryLoop()
-        stopBackgroundArpKeepAlive()
         cancelPageLoadWatchdog()
         if (wifiCallbackRegistered) {
             try {
@@ -1103,7 +1101,17 @@ class MainActivity : AppCompatActivity() {
             }
             wifiCallbackRegistered = false
         }
-        connectivityManager.bindProcessToNetwork(null)
+        if (linkReceiverRegistered) {
+            try {
+                unregisterReceiver(linkRecoveredReceiver)
+            } catch (_: Exception) {
+            }
+            linkReceiverRegistered = false
+        }
+        // Never unbind process Wi-Fi if 24/7 SentinelLiveService is active
+        if (!SentinelLiveService.isServiceRunning) {
+            connectivityManager.bindProcessToNetwork(null)
+        }
         probeExecutor.shutdownNow()
         webView?.let {
             webViewContainer.removeView(it)
