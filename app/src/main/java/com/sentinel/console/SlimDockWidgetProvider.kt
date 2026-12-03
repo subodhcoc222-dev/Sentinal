@@ -4,6 +4,7 @@ import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
 import android.content.Context
 import android.content.Intent
+import android.os.Bundle
 
 class SlimDockWidgetProvider : AppWidgetProvider() {
 
@@ -41,6 +42,16 @@ class SlimDockWidgetProvider : AppWidgetProvider() {
         } else {
             SentinelWidgetEngine.refreshAllAsync(context, forceConfig = true)
         }
+    }
+
+    override fun onAppWidgetOptionsChanged(
+        context: Context,
+        appWidgetManager: AppWidgetManager,
+        appWidgetId: Int,
+        newOptions: Bundle
+    ) {
+        super.onAppWidgetOptionsChanged(context, appWidgetManager, appWidgetId, newOptions)
+        SentinelWidgetEngine.updateAllWidgetsFromCache(context)
     }
 
     override fun onDisabled(context: Context) {
