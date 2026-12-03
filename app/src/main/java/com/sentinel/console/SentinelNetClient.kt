@@ -56,12 +56,16 @@ object SentinelNetClient {
         }
     }
 
-    fun syncNowBlocking(context: Context, forceConfig: Boolean = false, allowRetry: Boolean = true): Boolean {
+    fun syncNowBlocking(
+        context: Context,
+        forceConfig: Boolean = false,
+        allowRetry: Boolean = true
+    ): Boolean {
         if (!syncInFlight.compareAndSet(false, true)) return false
         return try {
             val wifiNet = findActiveWifiNetwork(context)
             if (wifiNet == null) {
-                SentinelWidgetStore.markOffline(context)
+                SentinelWidgetStore.markOfflineHard(context)
                 return false
             }
             val host = resolveHostForWifi(context, wifiNet)
@@ -86,11 +90,12 @@ object SentinelNetClient {
                 }
                 true
             } else {
-                SentinelWidgetStore.markOffline(context)
+                // Use 3-Strike Shield so transient ARP/router blips never flash OFFLINE
+                SentinelWidgetStore.recordSyncFailure(context)
                 false
             }
         } catch (_: Exception) {
-            SentinelWidgetStore.markOffline(context)
+            SentinelWidgetStore.recordSyncFailure(context)
             false
         } finally {
             syncInFlight.set(false)
