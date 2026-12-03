@@ -76,7 +76,6 @@ data class SentinelSnapshot(
         }
         if (raw <= 0L || syncEpochMs <= 0L) return raw
         val elapsedSec = max(0L, (System.currentTimeMillis() - syncEpochMs) / 1000L)
-        // Debt only ticks down while seated; Break/Bio/Emergency tick down in real-time
         val shouldTick = (pcPenSec > 0L && pcRepay) || bioActive || emActive || (state == "ON_BREAK" && !radarPresent)
         return if (shouldTick) max(0L, raw - elapsedSec) else raw
     }
@@ -113,24 +112,49 @@ object SentinelWidgetStore {
     private const val K_STATUS_TS = "status_ts"
     private const val K_CONFIG_TS = "config_ts"
     private const val K_ONLINE = "online"
+    private const val K_FAIL_STRIKES = "fail_strikes"
     private const val K_HOST = "host"
     private const val K_BIO_CONFIRM_EXP = "bio_confirm_exp"
     private const val K_FEEDBACK_MSG = "feedback_msg"
     private const val K_FEEDBACK_EXP = "feedback_exp"
 
     private const val CONFIG_STALE_MS = 15L * 60L * 1000L
+    private const val OFFLINE_STRIKE_THRESHOLD = 3
 
     fun saveStatus(context: Context, json: String, host: String) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putString(K_STATUS_JSON, json)
             .putLong(K_STATUS_TS, System.currentTimeMillis())
             .putBoolean(K_ONLINE, true)
+            .putInt(K_FAIL_STRIKES, 0)
             .putString(K_HOST, host)
             .apply()
     }
 
+    /**
+     * 3-Strike Offline Shield: brief 1-2s Wi-Fi/router blips never flash OFFLINE.
+     * Only marks offline after 3 consecutive failed sync cycles.
+     */
+    fun recordSyncFailure(context: Context) {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val strikes = prefs.getInt(K_FAIL_STRIKES, 0) + 1
+        val editor = prefs.edit().putInt(K_FAIL_STRIKES, strikes)
+        if (strikes >= OFFLINE_STRIKE_THRESHOLD) {
+            editor.putBoolean(K_ONLINE, false)
+        }
+        editor.apply()
+    }
+
     fun markOffline(context: Context) {
+        recordSyncFailure(context)
+    }
+
+    /**
+     * Immediate offline marker used ONLY when Wi-Fi interface is completely disconnected.
+     */
+    fun markOfflineHard(context: Context) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putInt(K_FAIL_STRIKES, OFFLINE_STRIKE_THRESHOLD)
             .putBoolean(K_ONLINE, false)
             .apply()
     }
@@ -270,7 +294,7 @@ object SentinelWidgetStore {
         }
 
         val cal = Calendar.getInstance()
-        val wday = cal.get(Calendar.DAY_OF_WEEK) - 1 // 0=Sun..6=Sat (matches ESP32 tm_wday)
+        val wday = cal.get(Calendar.DAY_OF_WEEK) - 1
         val curMin = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
 
         if (snap.slotIdx in slots.indices) {
