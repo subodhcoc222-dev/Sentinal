@@ -23,8 +23,8 @@ object SentinelWidgetEngine {
     const val ACTION_AUTO_TICK = "com.sentinel.console.WIDGET_AUTO_TICK"
 
     private const val BIO_CONFIRM_WINDOW_MS = 5000L
-    private const val ACTIVE_TICK_MS = 60_000L
-    private const val STUDY_TICK_MS = 180_000L
+    private const val FALLBACK_ACTIVE_TICK_MS = 60_000L
+    private const val FALLBACK_IDLE_TICK_MS = 180_000L
 
     // Pure Dual-Tone Monochrome Palette
     private val COLOR_PURE_WHITE = Color.parseColor("#FFFFFF")
@@ -53,6 +53,11 @@ object SentinelWidgetEngine {
         pendingResult: BroadcastReceiver.PendingResult
     ) {
         val appCtx = context.applicationContext
+        // Ensure 24/7 service is always alive on any widget interaction or system update
+        if (action != ACTION_CANCEL_BIO_CONFIRM) {
+            SentinelLiveService.ensureRunning(appCtx, forceSync = false)
+        }
+
         SentinelNetClient.executor.execute {
             try {
                 when (action) {
@@ -66,7 +71,7 @@ object SentinelWidgetEngine {
                         SentinelNetClient.syncNowBlocking(
                             appCtx,
                             forceConfig = forceCfg,
-                            allowRetry = (action == ACTION_REFRESH)
+                            allowRetry = true
                         )
                         val snap = SentinelWidgetStore.loadSnapshot(appCtx)
                         updateAllWidgetsFromCache(appCtx)
@@ -90,9 +95,10 @@ object SentinelWidgetEngine {
     fun refreshAllAsync(context: Context, forceConfig: Boolean = false) {
         val appCtx = context.applicationContext
         if (!hasAnyActiveWidgets(appCtx)) return
+        SentinelLiveService.ensureRunning(appCtx, forceSync = false)
         SentinelNetClient.executor.execute {
             try {
-                SentinelNetClient.syncNowBlocking(appCtx, forceConfig = forceConfig, allowRetry = false)
+                SentinelNetClient.syncNowBlocking(appCtx, forceConfig = forceConfig, allowRetry = true)
                 val snap = SentinelWidgetStore.loadSnapshot(appCtx)
                 updateAllWidgetsFromCache(appCtx)
                 scheduleSmartTick(appCtx, snap)
@@ -112,7 +118,7 @@ object SentinelWidgetEngine {
             } else {
                 SentinelWidgetStore.setFeedbackMessage(context, shortMsg(res.body, "END FAILED"))
             }
-            SentinelNetClient.syncNowBlocking(context, forceConfig = false, allowRetry = false)
+            SentinelNetClient.syncNowBlocking(context, forceConfig = false, allowRetry = true)
             val updated = SentinelWidgetStore.loadSnapshot(context)
             updateAllWidgetsFromCache(context)
             scheduleSmartTick(context, updated)
@@ -145,7 +151,7 @@ object SentinelWidgetEngine {
             }
             SentinelWidgetStore.setFeedbackMessage(context, friendly)
         }
-        SentinelNetClient.syncNowBlocking(context, forceConfig = false, allowRetry = false)
+        SentinelNetClient.syncNowBlocking(context, forceConfig = false, allowRetry = true)
         val updated = SentinelWidgetStore.loadSnapshot(context)
         updateAllWidgetsFromCache(context)
         scheduleSmartTick(context, updated)
@@ -172,7 +178,7 @@ object SentinelWidgetEngine {
             }
             SentinelWidgetStore.setFeedbackMessage(context, friendly)
         }
-        SentinelNetClient.syncNowBlocking(context, forceConfig = false, allowRetry = false)
+        SentinelNetClient.syncNowBlocking(context, forceConfig = false, allowRetry = true)
         val updated = SentinelWidgetStore.loadSnapshot(context)
         updateAllWidgetsFromCache(context)
         scheduleSmartTick(context, updated)
@@ -184,24 +190,18 @@ object SentinelWidgetEngine {
         return if (clean.length <= 20) clean else clean.substring(0, 19) + "…"
     }
 
-    // --- ZERO-PERMISSION SMART ALARM SCHEDULER ---
+    // --- FALLBACK SCHEDULER (ONLY USED IF 24/7 SERVICE IS NOT YET ACTIVE) ---
 
     fun scheduleSmartTick(context: Context, snap: SentinelSnapshot) {
-        if (!hasAnyActiveWidgets(context)) {
+        if (!hasAnyActiveWidgets(context) || SentinelLiveService.isServiceRunning) {
             cancelScheduledAction(context, ACTION_AUTO_TICK, 402)
             return
         }
         val delayMs = when {
-            !snap.online -> 0L
-            snap.isLiveCountdownMode() || snap.state == "ALARM_TRIGGERED" -> ACTIVE_TICK_MS
-            snap.state == "STUDYING" || snap.diffRunning -> STUDY_TICK_MS
-            else -> 0L
+            snap.isLiveCountdownMode() || snap.state == "ALARM_TRIGGERED" -> FALLBACK_ACTIVE_TICK_MS
+            else -> FALLBACK_IDLE_TICK_MS
         }
-        if (delayMs > 0L) {
-            scheduleOneShotAction(context, ACTION_AUTO_TICK, 402, delayMs)
-        } else {
-            cancelScheduledAction(context, ACTION_AUTO_TICK, 402)
-        }
+        scheduleOneShotAction(context, ACTION_AUTO_TICK, 402, delayMs)
     }
 
     private fun scheduleOneShotAction(
@@ -227,7 +227,7 @@ object SentinelWidgetEngine {
         }
     }
 
-    // --- PER-INSTANCE ADAPTIVE RENDERER (SUPPORTS COMPACT RESIZING) ---
+    // --- PER-INSTANCE ADAPTIVE RENDERER (MONOCHROME SMOKED GLASS) ---
 
     fun updateAllWidgetsFromCache(context: Context) {
         val mgr = AppWidgetManager.getInstance(context)
@@ -358,7 +358,6 @@ object SentinelWidgetEngine {
             if (snap.online) SentinelWidgetStore.computeSlotTimingLabel(slots, snap) else "NO WI-FI"
         )
 
-        // Bar 1: Duty Block (or Debt Repayment) — Pure White/Silver Gradient
         if (snap.pcPenSec > 0L) {
             val tot = snap.activeCountdownMaxSec()
             val rem = snap.activeCountdownRemSec()
@@ -384,7 +383,6 @@ object SentinelWidgetEngine {
             )
         }
 
-        // Bar 2: Break Bank / Live Countdown
         val liveCount = snap.isLiveCountdownMode() && snap.online
         if (liveCount) {
             val rem = snap.activeCountdownRemSec()
@@ -433,7 +431,6 @@ object SentinelWidgetEngine {
             )
         }
 
-        // Footer: Today Focus + Monochrome Action Pills
         if (!feedback.isNullOrBlank()) {
             v.setTextViewText(R.id.w_cmd_focus, feedback)
             v.setTextColor(R.id.w_cmd_focus, COLOR_PURE_WHITE)
