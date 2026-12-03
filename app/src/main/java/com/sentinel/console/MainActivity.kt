@@ -165,6 +165,10 @@ class MainActivity : AppCompatActivity() {
                     stopBackgroundArpKeepAlive()
                     setStatusIndicator(StatusState.OFFLINE)
 
+                    // Update home screen widgets to Offline state immediately without firing network calls
+                    SentinelWidgetStore.markOffline(applicationContext)
+                    SentinelWidgetEngine.updateAllWidgetsFromCache(applicationContext)
+
                     if (isInForeground && !isDashboardReady) {
                         txtRetryCounter.text = "Waiting for Wi-Fi / SENTINEL-OFFLINE..."
                     }
@@ -205,6 +209,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         isInForeground = true
+        webView?.onResume()
 
         // Stop background 25s ARP keep-alive immediately (foreground page polls every 750ms itself)
         stopBackgroundArpKeepAlive()
@@ -238,6 +243,7 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         super.onPause()
         isInForeground = false
+        webView?.onPause()
         cancelPageLoadWatchdog()
 
         // Pause aggressive 2s foreground retry loop while app is not visible
@@ -245,8 +251,9 @@ class MainActivity : AppCompatActivity() {
             mainHandler.removeCallbacks(retryLoopRunnable)
         }
 
-        // Start lightweight 25s ARP keep-alive ONLY if Wi-Fi is currently connected
+        // Sync home screen widgets immediately as user returns to launcher + start 25s ARP keep-alive
         if (boundWifiNetwork != null) {
+            SentinelWidgetEngine.refreshAllAsync(applicationContext, forceConfig = false)
             startBackgroundArpKeepAlive()
         }
     }
@@ -433,7 +440,10 @@ class MainActivity : AppCompatActivity() {
                 mainHandler.post(retryLoopRunnable)
             }
         } else {
-            // App running in background: resume 25s ARP warm-up timer
+            // App running in background: wake up home screen widgets & resume 25s ARP warm-up
+            if (isNewWifiSession) {
+                SentinelWidgetEngine.refreshAllAsync(applicationContext, forceConfig = false)
+            }
             startBackgroundArpKeepAlive()
         }
     }
