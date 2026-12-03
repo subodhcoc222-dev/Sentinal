@@ -5,13 +5,14 @@
     android:layout_height="match_parent"
     android:background="@drawable/widget_bg_card"
     android:orientation="vertical"
-    android:paddingStart="10dp"
-    android:paddingTop="10dp"
-    android:paddingEnd="10dp"
-    android:paddingBottom="10dp">
+    android:paddingStart="9dp"
+    android:paddingTop="8dp"
+    android:paddingEnd="9dp"
+    android:paddingBottom="8dp">
 
-    <!-- Top Strip: Slot Pill + Refresh Icon -->
+    <!-- Top Strip (Auto-hides on ultra-compact 1x1 size) -->
     <RelativeLayout
+        android:id="@+id/w_brk_top_bar"
         android:layout_width="match_parent"
         android:layout_height="wrap_content">
 
@@ -22,34 +23,36 @@
             android:layout_alignParentStart="true"
             android:layout_centerVertical="true"
             android:background="@drawable/widget_bg_tag"
+            android:letterSpacing="0.06"
             android:maxLines="1"
-            android:paddingStart="7dp"
+            android:paddingStart="6dp"
             android:paddingTop="2dp"
-            android:paddingEnd="7dp"
+            android:paddingEnd="6dp"
             android:paddingBottom="2dp"
             android:text="SLOT 1"
-            android:textColor="#94A3B8"
-            android:textSize="9.5sp"
+            android:textColor="#D4D4D8"
+            android:textSize="8.5sp"
             android:textStyle="bold" />
 
         <ImageView
             android:id="@+id/w_brk_refresh"
-            android:layout_width="24dp"
-            android:layout_height="24dp"
+            android:layout_width="22dp"
+            android:layout_height="22dp"
             android:layout_alignParentEnd="true"
             android:layout_centerVertical="true"
+            android:alpha="0.80"
             android:contentDescription="Sync"
             android:padding="4dp"
             android:scaleType="fitCenter"
             android:src="@drawable/ic_reload" />
     </RelativeLayout>
 
-    <!-- Apple-Style Circular Draining Ring + Live Countdown -->
+    <!-- Monochrome Watch-Dial Ring + Crisp Unblurred Center Typography -->
     <FrameLayout
         android:layout_width="match_parent"
         android:layout_height="0dp"
         android:layout_marginTop="2dp"
-        android:layout_marginBottom="4dp"
+        android:layout_marginBottom="3dp"
         android:layout_weight="1">
 
         <ImageView
@@ -65,8 +68,8 @@
             android:layout_gravity="center"
             android:gravity="center"
             android:orientation="vertical"
-            android:paddingStart="12dp"
-            android:paddingEnd="12dp">
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp">
 
             <TextView
                 android:id="@+id/w_brk_value"
@@ -95,25 +98,26 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:ellipsize="end"
-                android:letterSpacing="0.04"
+                android:letterSpacing="0.08"
                 android:maxLines="1"
-                android:text="BREAK LEFT"
-                android:textColor="#94A3B8"
-                android:textSize="8.5sp"
+                android:text="BANK LEFT"
+                android:textColor="#A1A1AA"
+                android:textSize="8sp"
                 android:textStyle="bold" />
         </LinearLayout>
     </FrameLayout>
 
-    <!-- Direct 2-Tap Guarded Bio Pass Pill -->
+    <!-- Direct 2-Tap Guarded Bio Pass Pill (Auto-hides on compact height) -->
     <TextView
         android:id="@+id/w_brk_btn_bio"
         android:layout_width="match_parent"
-        android:layout_height="26dp"
+        android:layout_height="24dp"
         android:background="@drawable/widget_pill_bio"
         android:gravity="center"
+        android:letterSpacing="0.06"
         android:maxLines="1"
-        android:text="BIO PASS 12m"
-        android:textColor="#A5F3FC"
-        android:textSize="9.5sp"
+        android:text="BIO PASS"
+        android:textColor="#E4E4E7"
+        android:textSize="9sp"
         android:textStyle="bold" />
 </LinearLayout>
